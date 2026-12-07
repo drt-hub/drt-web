@@ -201,7 +201,8 @@ drt run --verbose           # show row-level error details
 drt run --output json       # structured JSON output for CI/scripting
 drt run --log-format json   # structured JSON logging to stderr
 drt run --profile prd       # override profile (or DRT_PROFILE env var)
-drt run --cursor-value '…'  # override watermark cursor for backfill
+drt run --cursor-value '…'  # legacy/ad-hoc one-bound recovery; refused by sync.backfill
+drt run --select <sync> --backfill-start … --backfill-end …  # range override for one sync.backfill sync
 drt run --force-guards      # explicitly override a tripped run-time delete guard
 drt test                    # run post-sync validation tests
 drt test --select <name>    # test a specific sync
@@ -233,6 +234,11 @@ drt --show-completion       # show completion script
 See the [scheduling decision guide](docs/guides/scheduling.md) before choosing
 between warehouse-native scheduling, Dagster sensors, `drt serve`, or a deploy
 scaffold.
+
+To send one model to several destinations, use independently named syncs with
+a shared tag. The [fan-out guide](docs/guides/fan-out.md) covers per-leg state,
+watermarks, retries, partial failures, concurrency, and when ordering belongs
+in an orchestrator.
 
 ### Visualize your syncs
 
@@ -385,7 +391,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 ### Destinations
 
 <details>
-<summary><b>37 destinations</b> — warehouses, SaaS APIs, cloud storage, files &amp; webhooks (click to expand)</summary>
+<summary><b>38 destinations</b> — warehouses, SaaS APIs, cloud storage, files &amp; webhooks (click to expand)</summary>
 
 | Connector               | Status    | Install                            | Auth                              |
 | ----------------------- | --------- | ---------------------------------- | --------------------------------- |
@@ -408,6 +414,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Parquet file            | ✅ v0.5   | `pip install drt-core[parquet]`    | File path                         |
 | Amazon S3               | ✅ v0.7.9 | `pip install drt-core[s3]`         | AWS credential chain / env vars   |
 | [Amazon SQS](docs/connectors/sqs.md) | ✅ next | `pip install drt-core[sqs]`       | AWS credential chain / env vars   |
+| [Apache Kafka](docs/connectors/kafka.md) | ✅ next | `pip install drt-core[kafka]` | Explicit none / TLS / SASL over TLS |
 | Google Cloud Storage    | ✅ v0.7.9 | `pip install drt-core[gcs]`        | Application Default / Service Account Keyfile |
 | Azure Blob Storage      | ✅ v0.7.9 | `pip install drt-core[azure]`      | Connection string env / DefaultAzureCredential |
 | Microsoft Teams Webhook | ✅ v0.5   | (core)                             | Webhook URL                       |
