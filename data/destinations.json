@@ -86,6 +86,11 @@
       "kind": "destination"
     },
     {
+      "type": "kafka",
+      "display_name": "Apache Kafka",
+      "kind": "destination"
+    },
+    {
       "type": "klaviyo",
       "display_name": "Klaviyo",
       "kind": "destination"

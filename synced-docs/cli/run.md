@@ -46,14 +46,16 @@ drt run [OPTIONS]
 | `--vars` | `TEXT` |  | Override project vars for this run, e.g. --vars 'lookback_days: 1, tag: crm'. Takes precedence over DRT_VAR_* and drt_project.yml vars:. |
 | `--fail-fast` | `BOOLEAN` |  | Stop scheduling syncs after the first failure; in-flight syncs finish, remaining ones are reported as skipped. |
 | `--threads`, `-t` | `INTEGER` | `1` | Parallel execution threads. |
-| `--dry-run` | `BOOLEAN` |  | Preview without writing data. |
+| `--dry-run` | `BOOLEAN` |  | Preview without writing data; sync.backfill lists bounds without querying rows. |
 | `--verbose` | `BOOLEAN` |  | Show row-level error details. |
 | `--quiet`, `-q` | `BOOLEAN` |  | Suppress output except errors. Wins over --verbose. |
 | `--output`, `-o` | `TEXT` | `text` | Output format: text or json. |
 | `--profile`, `-p` | `TEXT` |  | Override profile (default: drt_project.yml or DRT_PROFILE). |
 | `--manifest-path` | `PATH` |  | dbt manifest for contract.source: dbt (default: target/manifest.json). |
 | `--log-format` | `[text\|json]` | `LogFormat.TEXT` | Log format: 'text' (default) or 'json' (structured JSON Lines, separate from --output json). |
-| `--cursor-value` | `TEXT` |  | Override cursor/watermark value for incremental syncs (backfill/recovery). |
+| `--cursor-value` | `TEXT` |  | Override the cursor/watermark for legacy/ad-hoc one-bound recovery (refused for sync.backfill). |
+| `--backfill-start` | `TEXT` |  | Start the windows of a sync.backfill here instead of at the stored checkpoint or the configured start: an integer for a numeric backfill, an ISO-8601 timestamp for a timestamp one. A start below the checkpoint is a bounded replay and never moves the checkpoint back. Needs exactly one selected sync, which must declare sync.backfill. |
+| `--backfill-end` | `TEXT` |  | Exclusive upper bound for the windows of a sync.backfill, replacing the configured or automatic ceiling. Same format and constraints as --backfill-start. |
 | `--full-refresh` | `BOOLEAN` |  | Clear the stored watermark first, so this run re-reads everything and then persists a fresh watermark. Does NOT reset tracked-mirror state — use `drt state reset --tracked-mirror` for that. |
 | `--force-guards` | `BOOLEAN` |  | Proceed when a run-time max_deletes/max_delete_pct guard trips; record the override in run results and history. |
 | `--diff` | `BOOLEAN` |  | When combined with --dry-run, show record-level diff (added/updated/deleted) for queryable destinations or a sample of records to send for non-queryable destinations. |
