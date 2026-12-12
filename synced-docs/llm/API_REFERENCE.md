@@ -39,7 +39,7 @@ query_tagging:            # optional: cost-attribution query tagging (#768)
   enabled: true           # default: true — every query gets an SQL comment/label; false disables
   extra:                  # optional: merged into every tag payload
     team: growth
-on_run_start:             # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+on_run_start:             # accepted/validated; execution is deferred (ADR 0022 PR 3+)
   - sql: "CALL begin_run('{{ run_id }}')"
     timeout: 5m           # optional; positive per-statement duration, max 1h
 on_run_end:               # same strict, ordered, non-empty object-list shape
@@ -282,7 +282,7 @@ destination:                # required: see Destination Configs below
   # ... destination-specific fields
 
 sync:                       # optional: all fields have defaults
-  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery
+  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports neither yet
   replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace
   match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
@@ -299,7 +299,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+  hooks:                    # pre_extract executes; post_load remains deferred (ADR 0022 PR 2)
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -337,6 +337,18 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
+  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
+    provider: anthropic     # only supported provider in phase 1
+    mode: realtime           # only supported mode in phase 1
+    model: claude-sonnet-5-5  # required; no permanent default
+    prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template
+    output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
+    max_rows: 1000
+    max_input_tokens: 200000
+    skip_unchanged: false   # true requires ai.key or destination.upsert_key
+    key: customer_id        # optional stable row identity
+    auth: {api_key_env: ANTHROPIC_API_KEY}
+    # unknown fields are rejected; prompt sees the post-mask row only
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none
@@ -432,8 +444,10 @@ and `--watermark` clears both. See `docs/guides/windowed-backfill.md`.
 
 `sync.hooks` cannot be combined with `sync.backfill`. Hook SQL is preserved for
 strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
-The configuration and validation surface is present, but hooks are **not yet
-executed** in this release. See `docs/guides/sync-hooks.md`.
+`pre_extract` executes once on a fresh source connection before extraction for
+the ten SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run,
+plan, exact replay, and backfill skip it. `post_load`, `on_run_start`, and
+`on_run_end` remain validated but unexecuted until later ADR 0022 slices.
 
 ### Write policy (`sync.write_policy`, #1238)
 
@@ -498,9 +512,9 @@ ordinary failed run (and a failed `drt plan`). `source: dbt` resolves an unquali
 without an enforced dbt contract, a missing manifest, an ambiguous ref or an unmappable type is a
 validation error. Guide: `docs/guides/column-contracts.md`.
 
-### Managed destination tables (`manage_table` / `on_schema_change`, v1.3, #760)
+### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL and MySQL destinations only (other destinations reject the keys at validation):
+PostgreSQL, MySQL, and ClickHouse destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -509,12 +523,18 @@ destination:
   upsert_key: [id]
   manage_table: true              # CREATE TABLE if missing (default false)
   on_schema_change: fail          # fail (default) | ignore | append_new_columns
+  # ClickHouse only: optional monotonic version for ReplacingMergeTree
+  # version_column: updated_at
 ```
 
 Checked after the first batch (and per batch) before the write. Created columns take their type from
 the declared `columns:` (else `TEXT`); added columns are nullable; drt never drops, renames or
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
+
+PostgreSQL and MySQL support all three schema-change policies. ClickHouse managed tables support
+only `fail` and `append_new_columns`; `on_schema_change: ignore` is rejected during configuration
+validation with a message directing operators to one of those policies.
 
 ### Catalog metadata (`meta:`, v1.3, #1226)
 
@@ -775,26 +795,27 @@ A server-side cursor is only valid while its connection is open, which breaks th
 closing the connection inside the retried unit. The shape every streaming source follows:
 
 ```python
-def _connect_and_execute():        # retried: connect + execute only
+def _connect_and_execute():  # retried: connect + execute only
     conn = self._connect(config)
     try:
-        cur = conn.cursor(name="drt_extract")   # named => server-side
+        cur = conn.cursor(name="drt_extract")  # named => server-side
         cur.itersize = config.fetch_size
         cur.execute(query)
         return conn, cur
     except BaseException:
-        conn.close()               # a failed attempt cleans up after itself
+        conn.close()  # a failed attempt cleans up after itself
         raise
+
 
 conn, cur = with_retry(_connect_and_execute, RetryConfig(), retry_on=self._is_transient)
 try:
     columns = []
     for row in cur:
-        if not columns:            # description is None until the first batch
+        if not columns:  # description is None until the first batch
             columns = [d[0] for d in cur.description]
         yield dict(zip(columns, row))
 finally:
-    conn.close()                   # also runs on GeneratorExit
+    conn.close()  # also runs on GeneratorExit
 ```
 
 Three traps, each of which is invisible to a mocked test and only shows up against a real server:
@@ -1283,6 +1304,29 @@ destination:
 
 > Uses `INSERT ... ON DUPLICATE KEY UPDATE ...` for idempotent writes.
 > `connection_string_env` takes precedence over individual parameters when both are set.
+
+### `type: sqlserver` (destination)
+
+```yaml
+destination:
+  type: sqlserver
+  host_env: TARGET_SQLSERVER_HOST       # or host:
+  port: 1433                            # default: 1433
+  database_env: TARGET_SQLSERVER_DB     # or database:
+  user_env: TARGET_SQLSERVER_USER       # or user:
+  password_env: TARGET_SQLSERVER_PASS   # or password:
+  schema: dbo                            # default for unqualified table names
+  table: activation.users                # one- or two-part name
+  mode: merge                            # insert | merge
+  upsert_key: [user_id]                  # required for merge
+```
+
+> Uses transaction-scoped `UPDATE`-then-`INSERT` with `UPDLOCK, HOLDLOCK`; it
+> never uses SQL Server `MERGE`. `sync.mode: replace` is rejected because the
+> destination opens a separate transaction for each batch and cannot atomically
+> combine the destructive delete with all later inserts. Use destination
+> `mode: merge` or `insert`. Mirror, swap replacement, tracked/diff mirror
+> strategies, hooks, and windowed backfill are unsupported.
 
 ### `type: clickhouse` (destination)
 
