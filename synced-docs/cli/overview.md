@@ -19,6 +19,7 @@ drt [OPTIONS] COMMAND [ARGS]...
 
 | Command | Description |
 | --- | --- |
+| [`ai-batch`](ai-batch.md) | Inspect and recover Anthropic AI batch submissions. |
 | [`apply`](apply.md) | Apply a plan only if recomputing it gives the same change set. |
 | [`build`](build.md) | Run sync(s) and their tests in one invocation (sequential). |
 | [`clean`](clean.md) | Clean up orphan __drt_swap shadow tables left by interrupted swaps. |
@@ -40,7 +41,7 @@ drt [OPTIONS] COMMAND [ARGS]...
 | [`run`](run.md) | Run sync(s) defined in the project. |
 | [`serve`](serve.md) | Start an HTTP endpoint that triggers drt syncs on demand. |
 | [`sources`](sources.md) | List available source connectors. |
-| [`state`](state.md) | Inspect and reset drt's durable state (watermarks, run state, mirror keys). |
+| [`state`](state.md) | Inspect and reset drt's durable state (watermarks, run state, AI cache, mirror keys). |
 | [`status`](status.md) | Show the status of the most recent sync runs. |
 | [`test`](test.md) | Run post-sync validation tests. |
 | [`validate`](validate.md) | Validate sync definitions against the JSON Schema. |
