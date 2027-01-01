@@ -31,6 +31,11 @@
       "kind": "destination"
     },
     {
+      "type": "duckdb",
+      "display_name": "DuckDB",
+      "kind": "destination"
+    },
+    {
       "type": "discord",
       "display_name": "Discord",
       "kind": "destination"
@@ -136,6 +141,11 @@
       "kind": "destination"
     },
     {
+      "type": "redshift",
+      "display_name": "Redshift",
+      "kind": "destination"
+    },
+    {
       "type": "rest_api",
       "display_name": "REST API",
       "kind": "destination"
@@ -163,6 +173,11 @@
     {
       "type": "snowflake",
       "display_name": "Snowflake",
+      "kind": "destination"
+    },
+    {
+      "type": "sqlserver",
+      "display_name": "SQL Server",
       "kind": "destination"
     },
     {
