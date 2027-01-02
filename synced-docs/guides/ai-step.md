@@ -78,6 +78,46 @@ This is intentionally a CLI-only gap. It is not exposed through MCP because
 it performs explicit model generation and displays potentially sensitive
 output directly to the operator who opted in.
 
+### A1 read-only AI lookups
+
+ADR 0033 A1 supports static warehouse/database enrichment under
+`sync.ai.lookups`. Each query is executed once through the source connector,
+then indexed and joined in memory after computed fields, field mappings and
+`sync.mask` have run. Queries must be one read-only `SELECT` or `WITH`
+statement; row values and templating are rejected.
+
+```yaml
+sync:
+  ai:
+    lookups:
+      - name: segment
+        query: "SELECT segment_id, tier FROM segments"
+        match: {segment_id: segment_id}
+        columns: [tier]
+        use: context
+        max_result_rows: 1000
+        on_missing: "null"
+```
+
+The exact keys are `name`, `query`, `match`, `columns`, `use`,
+`max_result_rows`, and `on_missing`. `match` maps an unmasked prepared row
+field to an unmasked result column; a field covered by `sync.mask` is rejected.
+`columns` is the explicit result allowlist. `use: context`
+keeps the values out of direct destination delivery only; the model still
+receives them and can copy them into its structured output. Do not put values
+in a context lookup that the destination must never receive. `use: output` keeps
+them under `row.ai.tools.<name>` for the destination. A missing match is either
+`null` or a fail-closed row error according to `on_missing`. Duplicate match keys,
+result-row overflow and query errors stop before model spend. Lookup values are
+included in the model input-token guard and in `skip_unchanged` fingerprints.
+
+Context values are removed before destination, result, plan, alert, DLQ, audit
+and state boundaries; this does not prevent the model from returning a copied
+value in `row.ai` or another configured output column. A1 is limited to
+realtime `drt run`, `drt run --dry-run`,
+and `drt ai-preview`; batch mode, `drt plan`, and `drt ai-compare` reject a
+sync that declares lookups.
+
 ### Compare prompt versions with `drt ai-compare`
 
 Use labelled examples to compare prompt files without reading the sync source:
@@ -145,7 +185,8 @@ output, delivery-unknown, and exhausted retries from the HTTP providers
 (`anthropic`, `gemini`, `openai`, and `openai_compatible`). Configuration,
 authentication (including provider HTTP 401/403), `max_rows`, and
 `max_input_tokens` errors remain fatal. The option is rejected for
-`mode: batch`, for the currently non-executable run-level `narrative`, and for
+`mode: batch`, for run-level `narrative` (which has its separate artifact
+failure policy), and for
 `provider: claude_code`; Claude Code process exits, expired or missing login,
 missing binary, and workspace/setup failures cannot be distinguished safely
 from an ambiguous invocation. Plan and `drt plan --generate-ai` continue to
@@ -189,10 +230,18 @@ A source whose rows omit a key entirely (rather than returning `null`) can be
 refused when the field only appears in later batches; return the key in every
 row, for example with an explicit column in the source query.
 
-`sync.mask` applies only to source-row values. It is not applied to values the
-model generates, including values copied into `output_columns`; configure the
-output schema and destination deliberately if generated values need different
+`sync.mask` applies to source-row values and to AI lookup result columns whose
+names match configured mask fields. It is not applied to values the model
+generates, including values copied into `output_columns`; configure the output
+schema and destination deliberately if generated values need different
 handling.
+
+AI preflight and execution read the source separately and do not retain a
+source snapshot between those phases. If source data changes after preflight,
+an `on_missing: error` lookup can therefore fail during execution after model
+calls for earlier rows have already happened. The error does not claim that the
+run made no model calls; use a stable source snapshot when that guarantee is
+required.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
@@ -458,10 +507,10 @@ table. A column whose type cannot hold the value fails at write time, after the
 model has been called. Before a large run, try one row with
 `drt run --select <sync> --limit 1`.
 
-### Run-level narrative snapshot and chunk/reduce seam (ADR 0032, slices 2–3)
+### Run-level narrative snapshot, chunk/reduce, and artifact execution (ADR 0032)
 
-`sync.ai.narrative` is currently a snapshot-and-plan capability only. A
-read-only `drt run --dry-run` or `drt plan` performs one source extraction,
+`sync.ai.narrative` uses one run-scoped post-mask snapshot. A
+`drt run --dry-run` or `drt plan` performs one source extraction,
 applies the normal lookup/computed-field/mapping/mask order, and materializes
 the bounded post-mask rows in process memory. It then canonicalizes the rows in
 the configured `order_by` order (using `snapshot_key` as an explicit tie
@@ -470,18 +519,33 @@ digest. Source arrival order is never used. Missing order fields and duplicate
 order keys fail closed.
 
 The snapshot metadata is safe to include in dry-run output, plan JSON and run
-results; raw rows, prompts and model output are not included. Slice 3 adds a
-pure, provider-neutral chunk/reduce request-plan seam for tests and future
-lifecycle wiring. It partitions the in-memory post-mask snapshot by bounded
-row count, serialized bytes and provider token estimates, reserves the complete
-call/input/output budget before generation, and validates both bounded chunk
-outputs and the configured final schema. It has no state, destination, artifact,
-retry, or lifecycle behavior. No provider client is called by dry-run, and a
-real `drt run` still refuses before source extraction; narrative generation and
-delivery remain later ADR 0032 slices. Data-dependent templates can render a
-larger final request after real chunk outputs are available; drt refuses that
-final call when it exceeds the size reserved during planning, even if chunk
-calls have already been spent.
+results; raw rows and prompts are not included. The chunk/reduce plan
+partitions by bounded row count, serialized bytes and provider token estimates,
+reserves the complete call/input/output budget before generation, and validates
+both bounded chunk outputs and the configured final schema. On a real `drt run`,
+generation happens only after the destination has finalized a complete,
+failure-free run. The only supported delivery is an explicit `run_artifact`
+path such as `narratives/{sync_name}/{sync_run_id}.json`; the artifact contains
+the validated output and bounded metadata, never the prompt, input rows, chunk
+summaries, credentials or raw provider errors. `on_error: skip` is the only
+supported narrative policy: a budget, provider, validation or artifact error
+leaves the table run successful and records a bounded warning. Narrative
+capture stops at the first narrative limit, while normal extraction and
+destination delivery continue for every row. A skipped narrative is not
+retried automatically, even when the normal watermark advances. `skip_unchanged`,
+destination-row delivery, Slack/alert delivery, Claude Code, and batch mode are
+not supported yet. OpenAI-compatible endpoints do not provide the verified
+token estimate required by preflight. Gemini is supported for narrative and
+group-summary execution: drt removes the internal `maxLength`/`maxItems`
+keywords from Gemini requests and validates those bounds locally on each
+response; a violation fails closed and skips the summary.
+`on_error: fail` is rejected during configuration validation as not supported
+yet. Before any provider generation, `drt run` requires the artifact writer and
+reuses an existing matching run-scoped artifact without calling the provider
+again. Concurrent runs with the same `sync_run_id`, or a crash after
+generation but before the atomic artifact write, can both pay for generation
+twice; no separate durable generation ledger is used. A delivery-unknown or
+otherwise skipped narrative is not retried automatically.
 
 ### Repository prompt files
 
@@ -1185,16 +1249,78 @@ writes one prose result per aggregate row.
 This recipe does not make the numbers trustworthy merely by putting them in
 the prompt. The model can still misstate a number in its explanation, so keep
 the SQL fields as the source of truth and treat the prose as a lossy summary.
-There is also no built-in run-level narrative over an arbitrary collection of
-rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
-budgeting, caching, and delivery lifecycle.
+The run-level narrative below is a separate, explicitly delivered capability;
+it does not turn per-row AI into an arbitrary collection-wide prompt. ADR 0032
+keeps its aggregation, budgeting, caching and delivery boundaries distinct.
 
-## Run-level narrative configuration (v1.6, configuration only)
+## Group summaries (B1)
 
-ADR 0032 defines a separate run-level narrative boundary. PR 1 accepts the
-configuration but does not execute it yet. A configured narrative therefore
-fails closed before source extraction and before any provider call; use the
-ordinary aggregate-row recipe above for an executable narrative today.
+Group summaries are a separate realtime AI mode from both per-row enrichment
+and the one-result-per-run `sync.ai.narrative` boundary. Set `group_by` to the
+post-mask columns that define a group. drt sends one bounded request per group;
+it does not calculate counts, sums, percentages, or other metrics. Put those
+facts in the source SQL (usually a `GROUP BY` relation) and let the model only
+explain the supplied rows.
+
+```yaml
+sync:
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    prompt: >-
+      Summarize this group without recalculating its SQL-owned facts:
+      {{ group | tojson_safe }} {{ rows | tojson_safe }}
+    output_schema:
+      type: object
+      properties: {summary: {type: string}}
+      required: [summary]
+      additionalProperties: false
+    group_by: [segment]
+    max_groups: 100
+    max_rows_per_group: 1000
+    max_group_input_bytes: 262144
+    max_input_tokens: 100000
+    max_output_tokens: 512
+    max_total_output_tokens: 25600
+    on_error: skip
+    group_summary_delivery:
+      type: run_artifact
+      path: summaries/{sync_name}/{sync_run_id}.json
+```
+
+The first slice supports realtime `drt run` and `drt run --dry-run` only. It
+rejects batch, plan/apply, AI compare/preview, run-level narrative, warehouse
+lookups, degraded row delivery, and providers without a bounded token and
+structured-schema contract with a clear “not supported yet” validation error.
+The complete group snapshot is bounded and canonically ordered before the
+first generation call. If any group, row, byte, input-token, or reserved
+output-token budget fails, no model call is made. Rows are masked before they
+are grouped and rendered; prompts, rows, and model outputs never enter logs,
+run results, plans, DLQ records, or ordinary alerts. Validated summaries are
+written only to the explicit run artifact.
+
+Group summaries support only `on_error: skip`; `fail` is rejected as not
+supported yet. This policy is independent of the normal sync `on_error`: a
+group-summary cap, provider, schema, capture, or artifact error records one
+bounded warning, skips the summaries, delivers ordinary rows, and leaves the
+normal watermark behavior unchanged. Skipped summaries are not automatically
+retried.
+
+There are no automatic provider retries for group calls. The complete
+preflight reservation is therefore a real ceiling: each group gets at most
+one generation attempt. Before any paid call, `drt run` requires the explicit
+artifact writer and checks for a matching run-scoped artifact. A valid existing
+artifact is reused without another provider call. Concurrent runs with the
+same `sync_run_id`, or a crash after generation but before the artifact write,
+can still pay twice; there is no separate generation ledger.
+
+## Run-level narrative configuration (v1.6, artifact execution)
+
+ADR 0032 defines a separate run-level narrative boundary. `drt run` executes
+the bounded artifact slice when `delivery.type: run_artifact` is configured.
+Dry-run and plan remain provider-free; use the ordinary aggregate-row recipe
+when a narrative should be written as a normal destination row instead.
 
 The accepted shape is intentionally bounded and explicit:
 
@@ -1222,7 +1348,7 @@ sync:
       max_input_tokens: 100000
       max_output_tokens: 512
       max_total_output_tokens: 25600
-      skip_unchanged: true
+      skip_unchanged: false # narrative sidecar caching is not supported yet
       key: weekly-segment-distribution
       on_error: skip
       delivery:
@@ -1230,7 +1356,7 @@ sync:
         path: narratives/{sync_name}/{sync_run_id}.json
 ```
 
-Only `input: prepared_rows` and `delivery.type: run_artifact` are accepted in
+Only `input: prepared_rows` and `delivery.type: run_artifact` are executable in
 this slice. The prompt source must be exactly one inline Jinja template or a
 bounded UTF-8 project-relative `prompt_file`; absolute paths, URIs, traversal,
 symlinks, interpolation in file paths, and credential-like artifact paths are
@@ -1238,11 +1364,11 @@ rejected. `order_by` or `snapshot_key` is required so later execution cannot
 rely on source arrival order. Artifact paths must include both run-scoped
 placeholders and end in `.json`.
 
-`row_ai_outputs`, dynamic retrieval, remote prompts, additional destinations,
-and narrative execution are not part of PR 1. The additive
-`NarrativeCapableAiClient` seam is present for the later chunk/reduce lifecycle;
-the frozen `Source`, `Destination`, `StateManager`, and existing `AiClient`
-Protocol surfaces remain unchanged.
+`row_ai_outputs`, dynamic retrieval, remote prompts, destination rows, Slack or
+alert delivery, narrative caching, and batch mode are not supported yet. The
+additive `NarrativeCapableAiClient` seam leaves the frozen `Source`,
+`Destination`, `StateManager`, and existing `AiClient` Protocol surfaces
+unchanged.
 
 ## Google Gemini provider
 
@@ -1277,7 +1403,11 @@ rejects the documented unenforced constraints `minLength`, `maxLength`,
 `minProperties`, `maxProperties`, `uniqueItems`, `contains`, `minContains`,
 and `maxContains`, plus the documented ignored `default` annotation, including
 the snake_case variants where applicable. The complete authored schema is
-still validated against JSON Schema after a response is received.
+still validated against JSON Schema after a response is received. The
+run-level narrative and group-summary paths omit `maxLength` and `maxItems`
+from Gemini requests, then enforce those two limits locally against the
+original schema. Any local schema failure is fail-closed and follows the
+existing `on_error: skip` policy.
 
 `countTokens` receives the full GenerateContent request shape before the first
 generation call. If Gemini cannot return a non-negative input count, the
@@ -1313,4 +1443,41 @@ request, and 429 guidance above were checked against Google's current
 [token guide](https://ai.google.dev/gemini-api/docs/tokens), and
 [troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting)
 pages. Live model compatibility and billing/account behavior are not claimed
-by the fake-client test suite.
+by the fake-client test suite; Gemini narrative and group-summary support has
+not been verified live.
+
+## Reviewing AI output before delivery
+
+`drt plan <sync> --include-values --recipient <age key> --generate-ai --out plan.json`
+calls the model (it spends), prints the generated `row.ai` values for changed
+rows, and seals the reviewed rows in the encrypted payload. `drt apply --exact`
+delivers those rows without calling the model again.
+
+Before the first model call drt consumes the complete post-transform, post-mask
+source snapshot, checks the payload row cap, and reads the destination once with
+an empty `row.ai` stand-in. NULL or duplicate keys, unsupported destination
+values, or an unreadable destination therefore stop the plan before anything is
+spent. The 10 MiB payload cap is also checked against the snapshot without
+`row.ai`; generated output is unknowable until after the model call, so a plan
+can still become unavailable if the final reviewed payload crosses that
+remaining limit. `row.ai` is an object, so DuckDB destinations cannot be planned
+with `--generate-ai`; `drt run` still writes to them.
+
+Destinations with `manage_table: true`, `on_schema_change` or `version_column` are
+not supported with `--generate-ai` yet. The
+source is read once, so the rows that were checked are the rows the model sees.
+
+The review prints at most 50 rows and shortens values over 500 characters. The
+authenticated `plan.json` records the hidden and shortened counts under
+`ai.review`, without storing the values. `drt apply --exact` refuses before any
+destination write when either count is non-zero and reports both counts without
+printing output values. An operator who accepts that incomplete review must
+pass `--accept-partial-review`; the flag is invalid without `--exact` and on a
+non-AI plan. MCP does not expose exact replay or payload decryption, so its
+`drt_apply` path cannot bypass this check.
+
+The review lists and counts only the rows the plan marks as changed. Exact
+apply replays the whole snapshot, so rows the plan found unchanged are sent
+again with the values the destination already held when the plan was made. If
+one of them changes at the destination before apply, the drift check reports it;
+raising `--allow-drift-pct` lets the snapshot value overwrite that change.

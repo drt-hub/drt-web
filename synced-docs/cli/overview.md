@@ -20,6 +20,8 @@ drt [OPTIONS] COMMAND [ARGS]...
 | Command | Description |
 | --- | --- |
 | [`ai-batch`](ai-batch.md) | Inspect and recover Anthropic AI batch submissions. |
+| [`ai-compare`](ai-compare.md) | Compare realtime prompt versions against labelled examples. |
+| [`ai-preview`](ai-preview.md) | Generate a small realtime AI sample locally without delivering it anywhere. |
 | [`apply`](apply.md) | Apply a plan only if recomputing it gives the same change set. |
 | [`build`](build.md) | Run sync(s) and their tests in one invocation (sequential). |
 | [`clean`](clean.md) | Clean up orphan __drt_swap shadow tables left by interrupted swaps. |
