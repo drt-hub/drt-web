@@ -29,9 +29,11 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 ## What shipped in v1.5.1
 
 - AI output can be mapped to destination columns with `sync.ai.output_columns`, the nested `ai` object can be omitted with `include_ai: false`, and `sync.ai.deliver_if` can filter on an exact validated output value.
+- B1 group summaries use `sync.ai.group_by` for one bounded, masked summary per group and write validated results only to an explicit `group_summary_delivery` run artifact; SQL remains authoritative for counts and sums, and this is distinct from `sync.ai.narrative`.
 - Realtime AI failures can opt into template-only degraded delivery with `on_failure: deliver_without_ai`; cache read/write failures are non-fatal and reported as bounded warnings.
 - `metadata_columns` can record per-row AI provider, model, template hash, and generation time; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
 - `drt_run_sync` preserves delivery counts in partial failures and reports AI filter/degraded-delivery counters. The AI first-run quickstart and warehouse approval recipe document the local and human-gated workflows.
+- `sync.ai.narrative` can run on `drt run` only with an explicit project-relative `run_artifact` delivery. It uses the complete post-mask snapshot after destination finalization, enforces row/chunk/call/input/output budgets, writes only validated output plus bounded metadata, and never puts prompts, input rows or model output in ordinary run results. Dry-run/plan remain provider-free; Gemini and OpenAI-compatible providers, narrative cache sidecars, destination rows, Slack/alerts, batch mode and Claude Code are not supported yet. `on_error: skip` is the only supported narrative policy: narrative budget/provider/artifact failures warn and do not fail the normal row sync; capture stops at a limit and all rows still deliver. A skipped narrative is not retried even when the watermark advances. A matching existing run artifact is reused before provider generation, but concurrent runs with the same run id or a crash between generation and the atomic write can pay for generation twice because there is no separate durable generation ledger.
 
 ## What drt is NOT
 
@@ -121,12 +123,14 @@ default:
 | Microsoft Teams | `teams` | Incoming Webhook, Adaptive Card support |
 | GitHub Actions | `github_actions` | workflow_dispatch trigger |
 | HubSpot CRM | `hubspot` | Contacts / Deals / Companies upsert |
+| Pipedrive | `pipedrive` | Search-then-update/create persons, organizations, or deals; exact match keys are `email`/`name`/`phone` for persons, `name` for organizations, and `title` for deals |
 | Zendesk | `zendesk` | Users / organizations upsert |
 | Google Sheets | `google_sheets` | Overwrite or append. Requires `drt-core[sheets]` |
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
 | SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
 | DuckDB (local) | `duckdb` | Local table with `insert`, keyed `merge`, or destination-strategy `mirror`; keyed merge supports `match_policy` and `fill_empty` (and mirror applies `fill_empty` to its upsert pass); managed tables are optional. Requires `drt-core[duckdb]` |
+| Redis | `redis` | Standalone upsert-only cache writes using a per-row key template and JSON or hash values; optional TTL. Requires `drt-core[redis]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |
